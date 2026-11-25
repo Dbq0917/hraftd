@@ -1,7 +1,10 @@
 package store
 
 import (
+	"fmt"
+	"io"
 	"os"
+	"sync"
 	"testing"
 	"time"
 )
@@ -170,4 +173,94 @@ func Test_StoreStatus(t *testing.T) {
 	if !isMeInFollowersOrLeader {
 		t.Errorf("me must be exist exclusively as a leader or as a follower")
 	}
+}
+
+// Test_RestoreConcurrentWrites verifies that restore decodes outside the
+// store lock and that writes made after the swap remain visible.
+func Test_RestoreConcurrentWrites(t *testing.T) {
+	s := New(true)
+	f := (*fsm)(s)
+	f.applySet("before", "old")
+
+	reader := &gatedReadCloser{
+		data:    []byte(`{"restored":"value"}`),
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+
+	restoreDone := make(chan error, 1)
+	go func() {
+		restoreDone <- f.Restore(reader)
+	}()
+	<-reader.started
+
+	writerStarted := make(chan struct{})
+	writerStop := make(chan struct{})
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		f.applySet("during-0", "value")
+		close(writerStarted)
+		for i := 1; ; i++ {
+			select {
+			case <-writerStop:
+				return
+			default:
+				f.applySet(fmt.Sprintf("during-%d", i), "value")
+			}
+		}
+	}()
+
+	select {
+	case <-writerStarted:
+	case <-time.After(time.Second):
+		close(reader.release)
+		t.Fatal("write blocked while restore was decoding")
+	}
+
+	close(reader.release)
+	if err := <-restoreDone; err != nil {
+		t.Fatalf("failed to restore store: %s", err)
+	}
+	close(writerStop)
+	<-writerDone
+
+	f.applySet("after", "value")
+	value, err := s.Get("after")
+	if err != nil {
+		t.Fatalf("failed to get key after restore: %s", err)
+	}
+	if value != "value" {
+		t.Fatalf("key written after restore was lost: %q", value)
+	}
+	if value, _ := s.Get("restored"); value != "value" {
+		t.Fatalf("restored key has wrong value: %q", value)
+	}
+	if value, _ := s.Get("before"); value != "" {
+		t.Fatalf("pre-restore key was not replaced: %q", value)
+	}
+}
+
+type gatedReadCloser struct {
+	data    []byte
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (r *gatedReadCloser) Read(p []byte) (int, error) {
+	r.once.Do(func() {
+		close(r.started)
+	})
+	<-r.release
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	return n, nil
+}
+
+func (r *gatedReadCloser) Close() error {
+	return nil
 }
