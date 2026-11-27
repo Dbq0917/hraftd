@@ -52,7 +52,7 @@ type Store struct {
 	RaftBind string
 	inmem    bool
 
-	mu sync.Mutex
+	mu sync.RWMutex
 	m  map[string]string // The key-value store for the system.
 
 	raft *raft.Raft // The consensus mechanism
@@ -134,8 +134,8 @@ func (s *Store) Open(enableSingle bool, localID string) error {
 
 // Get returns the value for the given key.
 func (s *Store) Get(key string) (string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.m[key], nil
 }
 
@@ -274,8 +274,8 @@ func (f *fsm) Apply(l *raft.Log) interface{} {
 
 // Snapshot returns a snapshot of the key-value store.
 func (f *fsm) Snapshot() (raft.FSMSnapshot, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
+	f.mu.RLock()
+	defer f.mu.RUnlock()
 
 	// Clone the map.
 	o := make(map[string]string)
@@ -292,8 +292,10 @@ func (f *fsm) Restore(rc io.ReadCloser) error {
 		return err
 	}
 
-	// Set the state from the snapshot, no lock required according to
-	// Hashicorp docs.
+	// Decode outside the lock so a large snapshot does not block reads or
+	// writes. Only swapping the table needs to be mutually exclusive.
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.m = o
 	return nil
 }

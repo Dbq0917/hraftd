@@ -1,7 +1,10 @@
 package store
 
 import (
+	"io"
 	"os"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -170,4 +173,128 @@ func Test_StoreStatus(t *testing.T) {
 	if !isMeInFollowersOrLeader {
 		t.Errorf("me must be exist exclusively as a leader or as a follower")
 	}
+}
+
+// Test_RestoreDoesNotBlockAccessDuringDecode verifies that a slow snapshot
+// decode does not hold the lock needed by reads or by new commands.
+func Test_RestoreDoesNotBlockAccessDuringDecode(t *testing.T) {
+	s := New(true)
+	f := (*fsm)(s)
+	f.applySet("before", "old")
+
+	rc := &gatedReadCloser{
+		data:    []byte(`{"restored":"value"}`),
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	restoreDone := make(chan error, 1)
+	go func() {
+		restoreDone <- f.Restore(rc)
+	}()
+
+	select {
+	case <-rc.started:
+	case <-time.After(time.Second):
+		close(rc.release)
+		t.Fatal("restore did not start decoding")
+	}
+
+	accessDone := make(chan struct{})
+	go func() {
+		defer close(accessDone)
+		s.Get("before")
+		f.applySet("during", "value")
+	}()
+
+	select {
+	case <-accessDone:
+	case <-time.After(time.Second):
+		close(rc.release)
+		t.Fatal("read or write blocked while restore was decoding")
+	}
+
+	close(rc.release)
+	if err := <-restoreDone; err != nil {
+		t.Fatalf("failed to restore store: %s", err)
+	}
+
+	if value, _ := s.Get("restored"); value != "value" {
+		t.Fatalf("restored key has wrong value: %q", value)
+	}
+	if value, _ := s.Get("before"); value != "" {
+		t.Fatalf("pre-restore key was not replaced: %q", value)
+	}
+}
+
+// Test_RestoreConcurrentAccess exercises table replacement against concurrent
+// reads and applies, making races visible to the race detector.
+func Test_RestoreConcurrentAccess(t *testing.T) {
+	s := New(true)
+	f := (*fsm)(s)
+	f.applySet("key", "initial")
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	start := make(chan struct{})
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				s.Get("key")
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				f.applySet("key", "updated")
+			}
+		}
+	}()
+
+	close(start)
+	for i := 0; i < 200; i++ {
+		if err := f.Restore(io.NopCloser(strings.NewReader(`{"key":"restored"}`))); err != nil {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("failed to restore store: %s", err)
+		}
+	}
+	close(stop)
+	wg.Wait()
+}
+
+type gatedReadCloser struct {
+	data    []byte
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (r *gatedReadCloser) Read(p []byte) (int, error) {
+	r.once.Do(func() {
+		close(r.started)
+	})
+	<-r.release
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	return n, nil
+}
+
+func (r *gatedReadCloser) Close() error {
+	return nil
 }
