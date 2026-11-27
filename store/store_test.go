@@ -1,9 +1,12 @@
 package store
 
 import (
+	"encoding/json"
 	"os"
 	"testing"
 	"time"
+
+	"github.com/hashicorp/raft"
 )
 
 // Test_StoreOpen tests that the store can be opened.
@@ -169,5 +172,55 @@ func Test_StoreStatus(t *testing.T) {
 	}
 	if !isMeInFollowersOrLeader {
 		t.Errorf("me must be exist exclusively as a leader or as a follower")
+	}
+}
+
+// Test_FSMApplyBadEntries tests that malformed or unrecognized log entries
+// are skipped without panicking, leaving the state machine untouched.
+func Test_FSMApplyBadEntries(t *testing.T) {
+	s := New(true)
+	f := (*fsm)(s)
+
+	if err := f.applySet("foo", "bar"); err != nil {
+		t.Fatalf("failed to seed key: %v", err)
+	}
+
+	// Undecodable entry must not panic and must return an error.
+	r := f.Apply(&raft.Log{Index: 1, Data: []byte("not-json-at-all")})
+	if r == nil {
+		t.Fatalf("expected error response for undecodable entry, got nil")
+	}
+	if _, ok := r.(error); !ok {
+		t.Fatalf("expected error response for undecodable entry, got %T", r)
+	}
+
+	// Unknown op must not panic and must return an error.
+	b, err := json.Marshal(&command{Op: "explode", Key: "foo"})
+	if err != nil {
+		t.Fatalf("failed to marshal command: %s", err)
+	}
+	r = f.Apply(&raft.Log{Index: 2, Data: b})
+	if r == nil {
+		t.Fatalf("expected error response for unknown op, got nil")
+	}
+	if _, ok := r.(error); !ok {
+		t.Fatalf("expected error response for unknown op, got %T", r)
+	}
+
+	// State must be unchanged after both bad entries.
+	if v, _ := s.Get("foo"); v != "bar" {
+		t.Fatalf("state changed by bad log entries, foo=%q", v)
+	}
+
+	// A valid entry must still apply cleanly afterwards.
+	b, err = json.Marshal(&command{Op: "set", Key: "baz", Value: "qux"})
+	if err != nil {
+		t.Fatalf("failed to marshal command: %s", err)
+	}
+	if r := f.Apply(&raft.Log{Index: 3, Data: b}); r != nil {
+		t.Fatalf("valid entry returned non-nil response: %v", r)
+	}
+	if v, _ := s.Get("baz"); v != "qux" {
+		t.Fatalf("valid entry not applied after bad entries, baz=%q", v)
 	}
 }

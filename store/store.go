@@ -256,10 +256,19 @@ func (s *Store) Status() (StoreStatus, error) {
 type fsm Store
 
 // Apply applies a Raft log entry to the key-value store.
+//
+// A log entry that cannot be decoded, or carries an unrecognized op, is
+// treated as a deterministic no-op: it is logged, skipped, and an error is
+// returned as the apply response. Every node in the cluster runs this same
+// code against the same log, so every node skips exactly the same entries
+// and the state machines stay identical. Panicking here would instead kill
+// the Raft goroutine, and the node would crash again on every restart when
+// the offending entry is replayed.
 func (f *fsm) Apply(l *raft.Log) interface{} {
 	var c command
 	if err := json.Unmarshal(l.Data, &c); err != nil {
-		panic(fmt.Sprintf("failed to unmarshal command: %s", err.Error()))
+		f.logger.Printf("skipping undecodable log entry at index %d: %s", l.Index, err)
+		return fmt.Errorf("failed to unmarshal command: %w", err)
 	}
 
 	switch c.Op {
@@ -268,7 +277,8 @@ func (f *fsm) Apply(l *raft.Log) interface{} {
 	case "delete":
 		return f.applyDelete(c.Key)
 	default:
-		panic(fmt.Sprintf("unrecognized command op: %s", c.Op))
+		f.logger.Printf("skipping log entry at index %d with unrecognized op %q", l.Index, c.Op)
+		return fmt.Errorf("unrecognized command op: %s", c.Op)
 	}
 }
 
