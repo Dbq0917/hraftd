@@ -40,6 +40,11 @@ func Test_NewServer(t *testing.T) {
 		t.Fatalf(`wrong value received for key k2: %s (expected "v2")`, string(b))
 	}
 
+	b = doGet(t, s.URL(), "k2?consistency=none")
+	if string(b) != `{"k2":"v2"}` {
+		t.Fatalf(`wrong value received for local read of key k2: %s (expected "v2")`, string(b))
+	}
+
 	doDelete(t, s.URL(), "k2")
 	b = doGet(t, s.URL(), "k2")
 	if string(b) != `{"k2":""}` {
@@ -47,6 +52,16 @@ func Test_NewServer(t *testing.T) {
 	}
 
 	doStatus(t, s.URL())
+	doReadIndex(t, s.URL())
+
+	resp, err := http.Get(fmt.Sprintf("%s/key/k1?consistency=invalid", s.URL()))
+	if err != nil {
+		t.Fatalf("failed to GET key with invalid consistency: %s", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid consistency returned %d, expected %d", resp.StatusCode, http.StatusBadRequest)
+	}
 }
 
 type testServer struct {
@@ -69,6 +84,10 @@ func newTestStore() *testStore {
 }
 
 func (t *testStore) Get(key string) (string, error) {
+	return t.m[key], nil
+}
+
+func (t *testStore) GetWithConsistency(key string, consistency store.ReadConsistency) (string, error) {
 	return t.m[key], nil
 }
 
@@ -98,6 +117,10 @@ func (t *testStore) Status() (store.StoreStatus, error) {
 		},
 		Followers: []store.Node{},
 	}, nil
+}
+
+func (t *testStore) ReadIndex() (uint64, error) {
+	return 42, nil
 }
 
 func doGet(t *testing.T, url, key string) string {
@@ -158,5 +181,25 @@ func doStatus(t *testing.T, url string) {
 	err = json.Unmarshal(body, &status)
 	if err != nil {
 		t.Fatalf("status is not a valid status json")
+	}
+}
+
+func doReadIndex(t *testing.T, url string) {
+	resp, err := http.Get(fmt.Sprintf("%s/readindex", url))
+	if err != nil {
+		t.Fatalf("failed to fetch read index: %s", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("failed to read response: %s", err)
+	}
+
+	var result map[string]uint64
+	if err := json.Unmarshal(body, &result); err != nil {
+		t.Fatalf("read index is not valid JSON: %s", err)
+	}
+	if result["index"] != 42 {
+		t.Fatalf("unexpected read index: %d", result["index"])
 	}
 }

@@ -80,9 +80,22 @@ curl -XGET localhost:11002/key/user2
 ```
 
 #### Stale reads
-Because any node will answer a GET request, and nodes may "fall behind" updates, stale reads are possible. Again, hraftd is a simple program, for the purpose of demonstrating a distributed key-value store. If you are particularly interested in learning more about issue, you should check out [rqlite](https://rqlite.io/). rqlite allows the client to control [read consistency](https://rqlite.io/docs/api/read-consistency/), allowing the client to trade off read-responsiveness and correctness.
+By default a GET is linearizable, even when it is served by a follower. Before
+reading, the node obtains the leader's current commit index with a lightweight
+heartbeat-based RPC, waits for its local FSM to apply that index, and then reads
+locally. The read itself is not appended to the Raft log, and the full read is
+not forwarded to the leader.
 
-Read-consistency support could be ported to hraftd if necessary.
+The consistency level can be selected per request:
+
+```bash
+curl 'localhost:11001/key/foo?consistency=linearizable' # default
+curl 'localhost:11001/key/foo?consistency=weak'         # local committed state
+curl 'localhost:11001/key/foo?consistency=none'         # local state, no check
+```
+
+`strong` is accepted as an alias for `linearizable`; unlike some systems it does
+not write the read through the Raft log.
 
 ### Tolerating failure
 Kill the leader process and watch one of the other nodes be elected leader. The keys are still available for query on the other nodes, and you can set keys on the new leader. Furthermore, when the first node is restarted, it will rejoin the cluster and learn about any updates that occurred while it was down.

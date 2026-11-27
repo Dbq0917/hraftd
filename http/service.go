@@ -39,6 +39,14 @@ type Service struct {
 	store Store
 }
 
+type consistencyStore interface {
+	GetWithConsistency(key string, consistency store.ReadConsistency) (string, error)
+}
+
+type readIndexStore interface {
+	ReadIndex() (uint64, error)
+}
+
 // New returns an uninitialized HTTP service.
 func New(addr string, store Store) *Service {
 	return &Service{
@@ -84,6 +92,8 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleJoin(w, r)
 	} else if r.URL.Path == "/status" {
 		s.handleStatus(w, r)
+	} else if r.URL.Path == "/readindex" {
+		s.handleReadIndex(w, r)
 	} else {
 		w.WriteHeader(http.StatusNotFound)
 	}
@@ -122,6 +132,7 @@ func (s *Service) handleJoin(w http.ResponseWriter, r *http.Request) {
 func (s *Service) handleStatus(w http.ResponseWriter, r *http.Request) {
 	if r.Method != "GET" {
 		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
 	}
 
 	status, err := s.store.Status()
@@ -147,6 +158,30 @@ func (s *Service) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Service) handleReadIndex(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "GET" {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+
+	storeWithReadIndex, ok := s.store.(readIndexStore)
+	if !ok {
+		http.Error(w, "read index is not supported", http.StatusNotImplemented)
+		return
+	}
+
+	index, err := storeWithReadIndex.ReadIndex()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(map[string]uint64{"index": index}); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+	}
+}
+
 func (s *Service) handleKeyRequest(w http.ResponseWriter, r *http.Request) {
 	getKey := func() string {
 		parts := strings.Split(r.URL.Path, "/")
@@ -161,8 +196,36 @@ func (s *Service) handleKeyRequest(w http.ResponseWriter, r *http.Request) {
 		k := getKey()
 		if k == "" {
 			w.WriteHeader(http.StatusBadRequest)
+			return
 		}
-		v, err := s.store.Get(k)
+
+		consistencyValue := r.URL.Query().Get("consistency")
+		if consistencyValue == "" {
+			consistencyValue = r.URL.Query().Get("level")
+		}
+		if consistencyValue == "" {
+			consistencyValue = r.URL.Query().Get("read_consistency")
+		}
+
+		var (
+			v   string
+			err error
+		)
+		if consistencyValue == "" {
+			v, err = s.store.Get(k)
+		} else {
+			consistency, parseErr := store.ParseReadConsistency(consistencyValue)
+			if parseErr != nil {
+				http.Error(w, parseErr.Error(), http.StatusBadRequest)
+				return
+			}
+
+			if storeWithConsistency, ok := s.store.(consistencyStore); ok {
+				v, err = storeWithConsistency.GetWithConsistency(k, consistency)
+			} else {
+				v, err = s.store.Get(k)
+			}
+		}
 		if err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
 			return

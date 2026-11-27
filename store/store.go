@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hashicorp/raft"
@@ -52,10 +53,25 @@ type Store struct {
 	RaftBind string
 	inmem    bool
 
-	mu sync.Mutex
+	mu sync.RWMutex
 	m  map[string]string // The key-value store for the system.
 
 	raft *raft.Raft // The consensus mechanism
+
+	transport raft.Transport
+	logStore  raft.LogStore
+	localAddr string
+
+	// appliedIndex is the last log index whose command has actually been
+	// applied to m. raft.AppliedIndex can run ahead of the FSM, so it is not
+	// sufficient for read-your-writes on its own.
+	appliedIndex atomic.Uint64
+	// snapshotIndex is the last command index covered by a restored snapshot.
+	snapshotIndex atomic.Uint64
+
+	// ReadTimeout bounds how long a read will wait for a leader read index
+	// and for the local FSM to catch up to it.
+	ReadTimeout time.Duration
 
 	logger *log.Logger
 }
@@ -63,9 +79,10 @@ type Store struct {
 // New returns a new Store.
 func New(inmem bool) *Store {
 	return &Store{
-		m:      make(map[string]string),
-		inmem:  inmem,
-		logger: log.New(os.Stderr, "[store] ", log.LstdFlags),
+		m:           make(map[string]string),
+		inmem:       inmem,
+		ReadTimeout: 5 * time.Second,
+		logger:      log.New(os.Stderr, "[store] ", log.LstdFlags),
 	}
 }
 
@@ -110,8 +127,14 @@ func (s *Store) Open(enableSingle bool, localID string) error {
 		stableStore = boltDB
 	}
 
+	// Wrap the transport so followers can request the leader's current commit
+	// index without appending a log entry.
+	s.transport = newReadIndexTransport(transport, s)
+	s.logStore = logStore
+	s.localAddr = string(transport.LocalAddr())
+
 	// Instantiate the Raft systems.
-	ra, err := raft.NewRaft(config, (*fsm)(s), logStore, stableStore, snapshots, transport)
+	ra, err := raft.NewRaft(config, (*fsm)(s), logStore, stableStore, snapshots, s.transport)
 	if err != nil {
 		return fmt.Errorf("new raft: %s", err)
 	}
@@ -132,10 +155,16 @@ func (s *Store) Open(enableSingle bool, localID string) error {
 	return nil
 }
 
-// Get returns the value for the given key.
+// Get returns the value for the given key using a linearizable read.
 func (s *Store) Get(key string) (string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	return s.GetWithConsistency(key, ReadConsistencyLinearizable)
+}
+
+// GetLocal returns the value for the given key from the local state machine
+// without checking whether this node is caught up with the leader.
+func (s *Store) GetLocal(key string) (string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.m[key], nil
 }
 
@@ -262,39 +291,67 @@ func (f *fsm) Apply(l *raft.Log) interface{} {
 		panic(fmt.Sprintf("failed to unmarshal command: %s", err.Error()))
 	}
 
+	var result interface{}
 	switch c.Op {
 	case "set":
-		return f.applySet(c.Key, c.Value)
+		result = f.applySet(c.Key, c.Value)
 	case "delete":
-		return f.applyDelete(c.Key)
+		result = f.applyDelete(c.Key)
 	default:
 		panic(fmt.Sprintf("unrecognized command op: %s", c.Op))
 	}
+
+	// Publish this only after the map mutation above is complete. Reads wait on
+	// this value before touching the map.
+	f.appliedIndex.Store(l.Index)
+	return result
 }
 
 // Snapshot returns a snapshot of the key-value store.
 func (f *fsm) Snapshot() (raft.FSMSnapshot, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
+	f.mu.RLock()
+	defer f.mu.RUnlock()
 
 	// Clone the map.
 	o := make(map[string]string)
 	for k, v := range f.m {
 		o[k] = v
 	}
-	return &fsmSnapshot{store: o}, nil
+	return &fsmSnapshot{
+		store:        o,
+		appliedIndex: f.appliedIndex.Load(),
+	}, nil
 }
 
 // Restore stores the key-value store to a previous state.
 func (f *fsm) Restore(rc io.ReadCloser) error {
-	o := make(map[string]string)
-	if err := json.NewDecoder(rc).Decode(&o); err != nil {
+	b, err := io.ReadAll(rc)
+	if err != nil {
 		return err
 	}
 
-	// Set the state from the snapshot, no lock required according to
-	// Hashicorp docs.
-	f.m = o
+	var snapshot struct {
+		Store        map[string]string `json:"store"`
+		AppliedIndex uint64            `json:"applied_index"`
+	}
+	if err := json.Unmarshal(b, &snapshot); err != nil {
+		// Backwards compatibility with snapshots written as a bare map.
+		if legacyErr := json.Unmarshal(b, &snapshot.Store); legacyErr != nil {
+			return err
+		}
+	}
+	if snapshot.Store == nil {
+		// Backwards compatibility with snapshots written as a bare map.
+		if err := json.Unmarshal(b, &snapshot.Store); err != nil {
+			return err
+		}
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.m = snapshot.Store
+	f.appliedIndex.Store(snapshot.AppliedIndex)
+	f.snapshotIndex.Store(snapshot.AppliedIndex)
 	return nil
 }
 
@@ -313,13 +370,20 @@ func (f *fsm) applyDelete(key string) interface{} {
 }
 
 type fsmSnapshot struct {
-	store map[string]string
+	store        map[string]string
+	appliedIndex uint64
 }
 
 func (f *fsmSnapshot) Persist(sink raft.SnapshotSink) error {
 	err := func() error {
 		// Encode data.
-		b, err := json.Marshal(f.store)
+		b, err := json.Marshal(struct {
+			Store        map[string]string `json:"store"`
+			AppliedIndex uint64            `json:"applied_index"`
+		}{
+			Store:        f.store,
+			AppliedIndex: f.appliedIndex,
+		})
 		if err != nil {
 			return err
 		}
